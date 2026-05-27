@@ -122,6 +122,46 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8000
 ```
 
+## Run With Docker
+
+Build the container from `python-microservice`:
+
+```bash
+docker build -t pay-to-play-engine .
+```
+
+Run it locally:
+
+```bash
+docker run --rm -p 8080:8080 pay-to-play-engine
+```
+
+The container starts the API with:
+
+```bash
+uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}
+```
+
+## Deploy To Google Cloud Run
+
+From `python-microservice`, build and push the image with Google Cloud Build:
+
+```bash
+gcloud builds submit --tag gcr.io/PROJECT_ID/pay-to-play-engine
+```
+
+Deploy it to Cloud Run:
+
+```bash
+gcloud run deploy pay-to-play-engine \
+  --image gcr.io/PROJECT_ID/pay-to-play-engine \
+  --platform managed \
+  --region REGION \
+  --allow-unauthenticated
+```
+
+After deployment, Cloud Run injects the `PORT` environment variable automatically.
+
 Open docs at:
 
 - `http://127.0.0.1:8000/docs`
