@@ -43,7 +43,7 @@ class MarketCalculationsRequest(BaseModel):
         description="P(Y=1|X=1). Logical statement input (Excel Y31 / Bayesian B18)",
         validation_alias=AliasChoices("prob_event_y_yes_given_x_yes", "p_no_invasion_given_yes_clash"),
     )
-    matrix_step: float = Field(0.05, gt=0.0, le=1.0)
+    matrix_step: float = Field(0.05, ge=0.01, le=1.0)
 
     @model_validator(mode="after")
     def validate_guard_bet(self) -> "MarketCalculationsRequest":
