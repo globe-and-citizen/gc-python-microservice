@@ -1,13 +1,26 @@
 from __future__ import annotations
 
+from io import StringIO
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import statsmodels.api as sm
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import AliasChoices, BaseModel, Field, model_validator
+from scipy.stats import beta as beta_dist
+from statsmodels.othermod.betareg import BetaModel
 
 app = FastAPI(title="Prediction Market Probability Engine", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 class MarketCalculationsRequest(BaseModel):
@@ -60,6 +73,24 @@ class MarketCalculationsResponse(BaseModel):
     matrix_axes: dict[str, list[float]]
     allocation_matrix: list[dict[str, float]]
     matrix_grid: list[list[float]]
+
+
+class BetaRegressionRequest(BaseModel):
+    csv_text: str = Field(..., min_length=1)
+    x_column: str = Field(..., min_length=1)
+    y_column: str = Field(..., min_length=1)
+    start_date: str | None = None
+    end_date: str | None = None
+    max_scatter_points: int = Field(1500, ge=200, le=10000)
+    grid_points: int = Field(200, ge=50, le=1000)
+
+
+class BetaRegressionResponse(BaseModel):
+    metadata: dict[str, Any]
+    summary: dict[str, Any]
+    scatter_points: list[dict[str, Any]]
+    regression_curve: list[dict[str, Any]]
+    predictions_at: list[dict[str, float]]
 
 
 def _round(value: float, digits: int = 10) -> float:
@@ -363,6 +394,201 @@ def calculate_engine(req: MarketCalculationsRequest) -> MarketCalculationsRespon
     return response
 
 
+def _parse_optional_date_to_utc_seconds(value: str | None, end_of_day: bool) -> int | None:
+    if not value:
+        return None
+
+    parsed = pd.to_datetime(value, errors="coerce", utc=True)
+    if pd.isna(parsed):
+        raise HTTPException(status_code=422, detail=f"Invalid date value: {value}")
+
+    if end_of_day:
+        parsed = parsed + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+
+    return int(parsed.timestamp())
+
+
+def _build_date_label_from_ts(ts_seconds: int) -> str:
+    return pd.to_datetime(ts_seconds, unit="s", utc=True).strftime("%m-%d-%Y %H:%M")
+
+
+def _parse_exported_compare_csv(csv_text: str) -> pd.DataFrame:
+    try:
+        df = pd.read_csv(StringIO(csv_text))
+    except Exception as exc:  # pragma: no cover - defensive parse handling
+        raise HTTPException(status_code=422, detail=f"Unable to parse CSV text: {exc}") from exc
+
+    required_columns = {"Date (UTC)", "Timestamp (UTC)"}
+    missing = [column for column in required_columns if column not in df.columns]
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "CSV is missing required export columns: "
+                + ", ".join(missing)
+                + ". Expected format from Search Polymarket Markets export."
+            ),
+        )
+
+    df = df.copy()
+    df["Timestamp (UTC)"] = pd.to_numeric(df["Timestamp (UTC)"], errors="coerce")
+    df = df.dropna(subset=["Timestamp (UTC)"])
+    if df.empty:
+        raise HTTPException(status_code=422, detail="CSV has no valid timestamp rows.")
+
+    df["Timestamp (UTC)"] = df["Timestamp (UTC)"].astype(int)
+    return df
+
+
+def _fit_beta_regression(req: BetaRegressionRequest) -> BetaRegressionResponse:
+    df = _parse_exported_compare_csv(req.csv_text)
+
+    x_column = req.x_column.strip()
+    y_column = req.y_column.strip()
+    if x_column not in df.columns or y_column not in df.columns:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Selected columns must exist in CSV. Missing: {[c for c in [x_column, y_column] if c not in df.columns]}",
+        )
+
+    if x_column in {"Date (UTC)", "Timestamp (UTC)"} or y_column in {"Date (UTC)", "Timestamp (UTC)"}:
+        raise HTTPException(status_code=422, detail="Pick market probability columns for X and Y, not date/timestamp columns.")
+
+    start_ts = _parse_optional_date_to_utc_seconds(req.start_date, end_of_day=False)
+    end_ts = _parse_optional_date_to_utc_seconds(req.end_date, end_of_day=True)
+    if start_ts is not None and end_ts is not None and end_ts < start_ts:
+        raise HTTPException(status_code=422, detail="end_date must be greater than or equal to start_date.")
+
+    total_rows = len(df)
+    filtered = df[["Timestamp (UTC)", x_column, y_column]].copy()
+
+    if start_ts is not None:
+        filtered = filtered.loc[filtered["Timestamp (UTC)"] >= start_ts]
+    if end_ts is not None:
+        filtered = filtered.loc[filtered["Timestamp (UTC)"] <= end_ts]
+
+    filtered[x_column] = pd.to_numeric(filtered[x_column], errors="coerce")
+    filtered[y_column] = pd.to_numeric(filtered[y_column], errors="coerce")
+    filtered_observations = filtered.dropna(subset=[x_column, y_column]).copy()
+
+    filtered_model = filtered_observations.loc[
+        filtered_observations[x_column].between(0.0, 1.0, inclusive="both")
+        & filtered_observations[y_column].between(0.0, 1.0, inclusive="both")
+    ].copy()
+
+    if len(filtered_model) < 12:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Not enough valid rows to fit beta regression after filtering. "
+                f"Need at least 12 points in [0,1]. "
+                f"Observed rows after numeric cleanup: {len(filtered_observations)}; "
+                f"rows in [0,1]: {len(filtered_model)}."
+            ),
+        )
+
+    # Beta regression requires the response strictly inside (0,1).
+    y_raw = filtered_model[y_column].to_numpy(dtype=float)
+    y = np.clip(y_raw, 1e-6, 1.0 - 1e-6)
+    x = filtered_model[x_column].to_numpy(dtype=float)
+
+    exog = sm.add_constant(x, has_constant="add")
+    model = BetaModel(y, exog)
+
+    try:
+        results = model.fit(maxiter=200, disp=False)
+    except Exception as exc:  # pragma: no cover - numerical fit failure handling
+        raise HTTPException(status_code=422, detail=f"Beta regression fit failed: {exc}") from exc
+
+    params = np.asarray(results.params, dtype=float)
+    if params.size < 2:
+        raise HTTPException(status_code=422, detail="Beta regression fit returned insufficient model parameters.")
+
+    x_grid = np.linspace(0.0, 1.0, req.grid_points)
+    exog_predict = sm.add_constant(x_grid, has_constant="add")
+    mu_predicted = np.asarray(results.predict(exog_predict), dtype=float)
+
+    phi_est = float(np.exp(float(params[-1])))
+    mu_safe = np.clip(mu_predicted, 1e-6, 1.0 - 1e-6)
+    p_alpha = mu_safe * phi_est
+    p_beta = (1.0 - mu_safe) * phi_est
+    lower_bound = beta_dist.ppf(0.025, p_alpha, p_beta)
+    upper_bound = beta_dist.ppf(0.975, p_alpha, p_beta)
+
+    prediction_xs = [0.0, 0.25, 0.5, 0.75, 1.0]
+    predictions_at: list[dict[str, float]] = []
+    for x_value in prediction_xs:
+        x_exog = np.array([[1.0, x_value]], dtype=float)
+        predicted = float(results.predict(x_exog)[0])
+        predictions_at.append({"x": x_value, "predicted_y": float(np.clip(predicted, 0.0, 1.0))})
+
+    filtered_observations = filtered_observations.sort_values("Timestamp (UTC)").reset_index(drop=True)
+    if len(filtered_observations) <= req.max_scatter_points:
+        scatter_df = filtered_observations
+    else:
+        # Random sampling preserves the observation cloud shape better than time-stride sampling.
+        scatter_df = filtered_observations.sample(n=req.max_scatter_points, random_state=42).sort_values("Timestamp (UTC)")
+    scatter_points = [
+        {
+            "x": float(row[x_column]),
+            "y": float(row[y_column]),
+            "timestamp": int(row["Timestamp (UTC)"]),
+            "date_utc": _build_date_label_from_ts(int(row["Timestamp (UTC)"])),
+        }
+        for _, row in scatter_df.iterrows()
+    ]
+
+    regression_curve = [
+        {
+            "x": float(x_grid[i]),
+            "mean": float(mu_predicted[i]),
+            "lower_95": float(lower_bound[i]),
+            "upper_95": float(upper_bound[i]),
+        }
+        for i in range(len(x_grid))
+    ]
+
+    start_data_ts = int(filtered_observations["Timestamp (UTC)"].min())
+    end_data_ts = int(filtered_observations["Timestamp (UTC)"].max())
+
+    summary = {
+        "sample_count": int(len(filtered_model)),
+        "observation_count": int(len(filtered_observations)),
+        "scatter_count": int(len(scatter_df)),
+        "rows_dropped": int(total_rows - len(filtered_model)),
+        "rows_outside_unit_interval": int(len(filtered_observations) - len(filtered_model)),
+        "intercept_x0": float(predictions_at[0]["predicted_y"]),
+        "intercept_x1": float(predictions_at[-1]["predicted_y"]),
+        "pseudo_r_squared": float(results.prsquared),
+        "log_likelihood": float(results.llf),
+        "slope": float(params[1]),
+        "precision_log": float(params[-1]),
+        "precision_phi": float(phi_est),
+        "start_timestamp": start_data_ts,
+        "end_timestamp": end_data_ts,
+        "start_date_utc": _build_date_label_from_ts(start_data_ts),
+        "end_date_utc": _build_date_label_from_ts(end_data_ts),
+    }
+
+    metadata = {
+        "x_column": x_column,
+        "y_column": y_column,
+        "required_columns": ["Date (UTC)", "Timestamp (UTC)", x_column, y_column],
+        "filter": {
+            "start_date": req.start_date,
+            "end_date": req.end_date,
+        },
+    }
+
+    return BetaRegressionResponse(
+        metadata=metadata,
+        summary=summary,
+        scatter_points=scatter_points,
+        regression_curve=regression_curve,
+        predictions_at=predictions_at,
+    )
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -371,3 +597,8 @@ def health() -> dict[str, str]:
 @app.post("/calculate-matrix", response_model=MarketCalculationsResponse)
 def calculate_matrix(req: MarketCalculationsRequest) -> MarketCalculationsResponse:
     return calculate_engine(req)
+
+
+@app.post("/beta-regression", response_model=BetaRegressionResponse)
+def beta_regression(req: BetaRegressionRequest) -> BetaRegressionResponse:
+    return _fit_beta_regression(req)
