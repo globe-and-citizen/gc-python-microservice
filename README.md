@@ -113,6 +113,34 @@ Legacy matrix axis keys are also included for backward compatibility:
 - `row_no_invasion_probabilities`
 - `col_clash_probabilities`
 
+### `POST /beta-regression`
+
+Runs a beta regression using CSV text exported from Search Polymarket Markets.
+
+Request body:
+
+```json
+{
+  "csv_text": "\"Date (UTC)\",\"Timestamp (UTC)\",\"...\"",
+  "x_column": "US x Cuba military clash in 2026? ... (Yes)",
+  "y_column": "Will the U.S. invade Cuba in 2026? ... (Yes)",
+  "start_date": "2026-03-01",
+  "end_date": "2026-05-26"
+}
+```
+
+Response includes:
+
+- `scatter_points` for plotting observations
+- `regression_curve` with mean and 95% bounds
+- `predictions_at` for fixed x values (`0, 0.25, 0.5, 0.75, 1`)
+- `summary` metrics (`intercept_x0`, `intercept_x1`, `pseudo_r_squared`, etc.)
+
+This endpoint does not alter export format; it consumes the existing CSV schema with required columns:
+
+- `Date (UTC)`
+- `Timestamp (UTC)`
+
 ## Run Locally
 
 ```bash
