@@ -8,7 +8,7 @@ import pandas as pd
 import statsmodels.api as sm
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import AliasChoices, BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field
 from scipy.stats import beta as beta_dist
 from statsmodels.othermod.betareg import BetaModel
 
@@ -58,16 +58,10 @@ class MarketCalculationsRequest(BaseModel):
     )
     matrix_step: float = Field(0.05, ge=0.01, le=1.0)
 
-    @model_validator(mode="after")
-    def validate_guard_bet(self) -> "MarketCalculationsRequest":
-        if self.guard_bet > self.capital:
-            raise ValueError("guard_bet must be <= capital")
-        return self
-
 
 class MarketCalculationsResponse(BaseModel):
     probabilities: dict[str, Any]
-    payout_snapshot: dict[str, float]
+    payout_snapshot: dict[str, Any]
     pay_to_play_cells: list[dict[str, Any]]
     spreadsheet_details: dict[str, Any]
     matrix_axes: dict[str, list[float]]
@@ -98,7 +92,7 @@ def _round(value: float, digits: int = 10) -> float:
 
 
 def calculate_engine(req: MarketCalculationsRequest) -> MarketCalculationsResponse:
-    # Input aliases matching spreadsheet semantics.
+    # Input aliases keep compatibility with workbook-derived requests.
     p_x1 = req.prob_event_x_yes
     p_x0 = 1.0 - p_x1
     p_y1 = req.prob_event_y_yes
@@ -121,6 +115,8 @@ def calculate_engine(req: MarketCalculationsRequest) -> MarketCalculationsRespon
 
     capital = req.capital
     guard_bet = req.guard_bet
+    if guard_bet > capital:
+        raise HTTPException(status_code=422, detail="guard_bet must be <= capital")
     mm_bet = capital - guard_bet
 
     # Pay-To-Play Y/Z block payouts.
